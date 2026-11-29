@@ -3,18 +3,23 @@ import pandas as pd
 from datetime import datetime, timedelta, time
 import time as timer_module
 import random
+from zoneinfo import ZoneInfo
+from supabase import create_client
 
 # ==============================================================================
 # 1. CONFIGURATION (MODE CLAIR FORCÉ ☀️)
 # ==============================================================================
 st.set_page_config(page_title="Suivi V78 Local", layout="wide", page_icon="💻")
 
-# 🔑 MOTS DE PASSE
-MOT_DE_PASSE_REGLEUR = "1234"
-MOT_DE_PASSE_CHEF = "0000"
+# 🔑 MOTS DE PASSE (rangés dans .streamlit/secrets.toml, jamais dans le code)
+MOT_DE_PASSE_REGLEUR = st.secrets["MOT_DE_PASSE_REGLEUR"]
+MOT_DE_PASSE_CHEF = st.secrets["MOT_DE_PASSE_CHEF"]
+
+TZ_PARIS = ZoneInfo("Europe/Paris")
 
 def get_heure_fr():
-    return datetime.utcnow() + timedelta(hours=1)
+    # Heure de Paris réelle (gère l'heure d'été), sans fuseau pour rester compatible avec le reste du code
+    return datetime.now(TZ_PARIS).replace(tzinfo=None)
 
 if 'mode_admin' not in st.session_state: st.session_state.mode_admin = False
 
@@ -66,18 +71,92 @@ COLS_CONSIGNES = ["Type", "MSN", "Poste", "Emplacement", "Moteur"]
 COLS_PANNES = ["Zone", "Nom"]
 COLS_OBJ = ["Valeur"]
 
-if "db_logs" not in st.session_state: st.session_state.db_logs = pd.DataFrame(columns=COLS_LOGS)
-if "db_consignes" not in st.session_state: st.session_state.db_consignes = pd.DataFrame(columns=COLS_CONSIGNES)
-if "db_pannes" not in st.session_state:
-    data_defaut = [["GAUCHE", "🔧 Capot Gauche (ST1)"], ["GAUCHE", "🔧 PAF"], ["DROIT", "🔧 Capot Droit (ST2)"], ["GENERIC", "⚠️ SO3 - Pipes"]]
-    st.session_state.db_pannes = pd.DataFrame(data_defaut, columns=COLS_PANNES)
-if "db_objectif" not in st.session_state: st.session_state.db_objectif = pd.DataFrame([[35]], columns=COLS_OBJ)
+# ------------------------------------------------------------------------------
+# 💾 BASE DE DONNÉES SUPABASE (projet suivi-mesure)
+# Les données sont partagées entre tous les utilisateurs et survivent aux rechargements.
+# La clé "service_role" ne doit exister QUE dans les secrets, jamais dans le code.
+# ------------------------------------------------------------------------------
+PANNES_DEFAUT = [["GAUCHE", "🔧 Capot Gauche (ST1)"], ["GAUCHE", "🔧 PAF"], ["DROIT", "🔧 Capot Droit (ST2)"], ["GENERIC", "⚠️ SO3 - Pipes"]]
+OBJECTIF_DEFAUT = 35
+TAILLE_PAGE = 1000  # Supabase renvoie au maximum 1000 lignes par requête
 
-def safe_read(key_name): return st.session_state[key_name]
+@st.cache_resource
+def get_client():
+    return create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_SERVICE_KEY"])
+
+sb = get_client()
+
+def lire_tout(table, colonnes, ordre="id"):
+    """Lit toutes les lignes d'une table, page par page."""
+    lignes, debut = [], 0
+    while True:
+        page = sb.table(table).select(colonnes).order(ordre).range(debut, debut + TAILLE_PAGE - 1).execute().data
+        lignes.extend(page)
+        if len(page) < TAILLE_PAGE: return lignes
+        debut += TAILLE_PAGE
+
+def lire_logs():
+    lignes = lire_tout("events", "ts,poste,se_unique,msn,etape,info_sup", ordre="ts")
+    if not lignes: return pd.DataFrame(columns=COLS_LOGS)
+    brut = pd.DataFrame(lignes)
+    ts = pd.to_datetime(brut["ts"], utc=True, format="ISO8601").dt.tz_convert(TZ_PARIS)
+    return pd.DataFrame({
+        "Date": ts.dt.strftime("%Y-%m-%d"), "Heure": ts.dt.strftime("%H:%M:%S"),
+        "Poste": brut["poste"], "SE_Unique": brut["se_unique"], "MSN_Display": brut["msn"],
+        "Etape": brut["etape"], "Info_Sup": brut["info_sup"].fillna(""),
+    })
+
+def lire_consignes():
+    lignes = lire_tout("consignes", "type,msn,poste,emplacement,moteur")
+    if not lignes: return pd.DataFrame(columns=COLS_CONSIGNES)
+    brut = pd.DataFrame(lignes)
+    return pd.DataFrame({
+        "Type": brut["type"], "MSN": brut["msn"], "Poste": brut["poste"],
+        "Emplacement": brut["emplacement"], "Moteur": brut["moteur"].fillna("PW"),
+    })
+
+def lire_pannes():
+    lignes = lire_tout("pannes", "zone,nom")
+    if not lignes:  # Premier lancement : on remplit avec la liste par défaut
+        sb.table("pannes").insert([{"zone": z, "nom": n} for z, n in PANNES_DEFAUT]).execute()
+        return pd.DataFrame(PANNES_DEFAUT, columns=COLS_PANNES)
+    return pd.DataFrame([[l["zone"], l["nom"]] for l in lignes], columns=COLS_PANNES)
+
+def lire_objectif():
+    lignes = sb.table("settings").select("value").eq("key", "objectif").execute().data
+    valeur = int(lignes[0]["value"]) if lignes and str(lignes[0]["value"]).isdigit() else OBJECTIF_DEFAUT
+    return pd.DataFrame([[valeur]], columns=COLS_OBJ)
+
+LECTEURS = {"db_logs": lire_logs, "db_consignes": lire_consignes, "db_pannes": lire_pannes, "db_objectif": lire_objectif}
+
+def ligne_vers_supabase(key_name, row):
+    """Convertit une ligne de l'appli (dict par nom de colonne) en ligne de la table."""
+    if key_name == "db_logs":
+        ts = datetime.strptime(f"{row['Date']} {row['Heure']}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ_PARIS)
+        return "events", {"ts": ts.isoformat(), "poste": row["Poste"], "se_unique": row["SE_Unique"],
+                          "msn": row["MSN_Display"], "etape": row["Etape"], "info_sup": row["Info_Sup"]}
+    if key_name == "db_consignes":
+        return "consignes", {"type": row["Type"], "msn": row["MSN"], "poste": row["Poste"],
+                             "emplacement": row["Emplacement"], "moteur": row["Moteur"]}
+    if key_name == "db_pannes":
+        return "pannes", {"zone": row["Zone"], "nom": row["Nom"]}
+    raise ValueError(f"Table inconnue : {key_name}")
+
+def safe_read(key_name): return LECTEURS[key_name]()
+
 def append_row(key_name, new_row_list, cols):
-    df_new = pd.DataFrame([new_row_list], columns=cols)
-    st.session_state[key_name] = pd.concat([st.session_state[key_name], df_new], ignore_index=True)
-def overwrite_data(key_name, df_to_write): st.session_state[key_name] = df_to_write
+    table, ligne = ligne_vers_supabase(key_name, dict(zip(cols, new_row_list)))
+    sb.table(table).insert(ligne).execute()
+
+def overwrite_data(key_name, df_to_write):
+    if key_name == "db_objectif":
+        valeur = int(df_to_write.iloc[0]["Valeur"])
+        sb.table("settings").upsert({"key": "objectif", "value": str(valeur)}).execute()
+        return
+    table = {"db_logs": "events", "db_consignes": "consignes", "db_pannes": "pannes"}[key_name]
+    sb.table(table).delete().gte("id", 0).execute()  # Supabase exige un filtre pour supprimer
+    lignes = [ligne_vers_supabase(key_name, r)[1] for r in df_to_write.to_dict("records")]
+    if lignes: sb.table(table).insert(lignes).execute()
 
 df = safe_read("db_logs")
 if not df.empty:
